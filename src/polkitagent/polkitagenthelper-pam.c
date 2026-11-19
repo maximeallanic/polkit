@@ -66,6 +66,15 @@
  */
 #define PAM_SERVICE_NAME_CONCURRENT "polkit-1-concurrent"
 
+/* Optional, and only meaningful beside PAM_SERVICE_NAME_CONCURRENT. When it exists, a win of the concurrent stack
+ * (the fingerprint) is not the end of the request: it is one factor, and this stack, run in the agent's own
+ * conversation, asks for the second (a PIN). Without this file a win authenticates alone, as before.
+ */
+#define PAM_SERVICE_NAME_PIN "polkit-1-pin"
+
+/* Wrong answers the PIN stack gets per win before the request falls back to the password prompt. */
+#define PIN_TRIES 3
+
 /* What the concurrent stack promises the PAM configuration around it, for
  * installers that write that configuration and can only read the binary
  * (strings(1) finds it). Raised whenever the promise changes:
@@ -74,10 +83,14 @@
  *      its failure path (pam_faillock's authfail counts it)
  *   2  a win ends the request in the conversation; nothing after the
  *      abandoned prompt runs
+ *   3  as 2, unless PAM_SERVICE_NAME_PIN exists: then a win only opens that
+ *      stack's questions (same conversation, PIN_TRIES answers). Right: the
+ *      request ends as in 2. Wrong, locked out or no more tries: the password
+ *      prompt is asked again and the win is spent.
  *
  * A helper without the marker that supports PAM_SERVICE_NAME_CONCURRENT is 1.
  */
-static const char concurrent_contract[] __attribute__ ((used)) = "polkit-1-concurrent-contract=2";
+static const char concurrent_contract[] __attribute__ ((used)) = "polkit-1-concurrent-contract=3";
 
 /* Linux-PAM reads both, preferring /etc. */
 static const char *pam_service_directories[] = { "/etc/pam.d", "/usr/lib/pam.d" };
@@ -96,6 +109,8 @@ typedef struct
   const char *user_to_auth;
   int pidfd;
   int uid;
+  int questions;              /* prompts relayed to the agent so far */
+  gboolean agent_failed;      /* the agent closed or broke the connection while a prompt waited */
 } ConversationData;
 
 /* The concurrent child's process group while the race runs, else 0. */
@@ -317,6 +332,50 @@ run_concurrent_account_check (const char *user_to_auth)
   if (pam_h != NULL)
     pam_end (pam_h, rc);
   return permitted;
+}
+
+typedef enum
+{
+  PIN_PASSED,      /* the second factor was given */
+  PIN_REFUSED,     /* wrong, locked out or out of tries: back to the password prompt */
+  PIN_AGENT_GONE   /* the agent went away: nothing more to ask */
+} PinOutcome;
+
+/* The second factor after a win of the concurrent stack, asked in the agent's own conversation: PAM_SERVICE_NAME_PIN
+ * runs as root with the same conversation function, so its prompt reaches the agent like the password's and the
+ * answer comes back on the same stdin. A fresh ConversationData has no verdict descriptor, so the conversation is
+ * a plain relay. Each call of the stack is one try; a stack that fails without asking anything (locked out by
+ * pam_faillock, or broken) ends the phase at once, whatever tries are left.
+ *
+ * The caller is itself inside the conversation of the password stack, blocked on that stack's first prompt: this
+ * runs there, nested, so there is still a single reader of the agent's stdin and nothing to cancel. The password
+ * prompt is simply asked again afterwards.
+ */
+static PinOutcome
+run_pin_phase (const char *user_to_auth)
+{
+  ConversationData pin_request = { -1, -1, NULL, user_to_auth, -1, -1, 0, FALSE };
+  struct pam_conv conversation = { conversation_function, &pin_request };
+  int attempt;
+
+  for (attempt = 0; attempt < PIN_TRIES; attempt++)
+    {
+      int asked = pin_request.questions;
+
+      if (authenticate_with_pam (PAM_SERVICE_NAME_PIN, user_to_auth, &conversation, TRUE))
+        return PIN_PASSED;
+
+      if (pin_request.agent_failed)
+        return PIN_AGENT_GONE;
+
+      if (pin_request.questions == asked)
+        return PIN_REFUSED;
+
+      /* libpam's own, translated, "Authentication failure": the helper has no strings of its own. */
+      send_to_helper ("PAM_ERROR_MSG", pam_strerror (NULL, PAM_AUTH_ERR));
+    }
+
+  return PIN_REFUSED;
 }
 
 static gboolean
@@ -622,7 +681,7 @@ main (int argc, char *argv[])
   char *user_to_auth_free = NULL;
   char *cookie = NULL;
   struct pam_conv pam_conversation;
-  ConversationData conversation_data = { -1, -1, NULL, NULL, -1, -1 };
+  ConversationData conversation_data = { -1, -1, NULL, NULL, -1, -1, 0, FALSE };
 
   rc = 0;
 
@@ -818,6 +877,8 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
           send_to_helper ("PAM_PROMPT_ECHO_ON", msg[i]->msg);
 
         conv1:
+          if (conversation_data != NULL)
+            conversation_data->questions++;
           /* Wait for the agent, or for the concurrent stack's verdict. */
           for (;;)
             {
@@ -834,16 +895,41 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
                 {
                   syslog (LOG_NOTICE, "no answer from the agent: %s",
                           line == 0 ? "it closed the connection" : strerror (errno));
+                  if (conversation_data != NULL)
+                    conversation_data->agent_failed = TRUE;
                   goto error;
                 }
 
-              /* Success ends the request. Failure leaves this prompt the only way
-               * through: stop watching and keep waiting.
+              /* Success ends the request, unless the PIN stack exists: then it is the first of two factors.
+               * Failure leaves this prompt the only way through: stop watching and keep waiting.
                */
               if (read (verdict_fd, &verdict, 1) == 1 && verdict == CONCURRENT_VERDICT_SUCCESS)
                 {
-                  concurrent_won = TRUE;
-                  goto error;
+                  PinOutcome pin;
+
+                  if (!pam_service_exists (PAM_SERVICE_NAME_PIN))
+                    {
+                      concurrent_won = TRUE;
+                      goto error;
+                    }
+
+                  /* The win is spent whatever follows: the reader is not asked again for this request. */
+                  close (verdict_fd);
+                  conversation_data->verdict_fd = -1;
+
+                  pin = run_pin_phase (conversation_data->user_to_auth);
+                  if (pin == PIN_PASSED)
+                    {
+                      concurrent_won = TRUE;
+                      goto error;
+                    }
+                  if (pin == PIN_AGENT_GONE)
+                    goto error;
+
+                  /* Refused: the password prompt this conversation is still answering, again. */
+                  send_to_helper (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF ? "PAM_PROMPT_ECHO_OFF" : "PAM_PROMPT_ECHO_ON",
+                                  msg[i]->msg);
+                  continue;
                 }
 
               close (verdict_fd);
