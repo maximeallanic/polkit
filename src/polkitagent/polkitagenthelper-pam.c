@@ -116,11 +116,11 @@ typedef struct
 /* The concurrent child's process group while the race runs, else 0. */
 static volatile sig_atomic_t concurrent_group;
 
-/* Signals that can end the helper mid-race. Agents cancel with SIGTERM, and
- * an agent that has gone raises SIGPIPE; either would otherwise orphan the
- * concurrent child, still holding the reader.
+/* Signals that end the helper mid-race. Agents cancel with SIGTERM; the signal
+ * would otherwise orphan the concurrent child, still holding the reader.
+ * SIGPIPE is not one of them: see note_agent_gone.
  */
-static const int ending_signals[] = { SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM };
+static const int ending_signals[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
 
 static int conversation_function (int n, const struct pam_message **msg, struct pam_response **resp, void *data);
 static int null_conversation_function (int n, const struct pam_message **msg, struct pam_response **resp,
@@ -414,6 +414,36 @@ end_with_concurrent_stack (int signal_number)
   raise (signal_number);
 }
 
+/* The agent closed its end of the pipe or socket while the helper still had
+ * something to write: it was cancelled or timed out. That is the end of an
+ * abandoned request, not a crash of the helper, so SIGPIPE must not kill it
+ * (the unit would be marked failed, and its exit status says nothing about the
+ * system). Stop the race, return, and let the failed write report EPIPE: the
+ * request then ends as any request that was not authenticated, with status 2.
+ * Installed for every run, whether or not the concurrent stack is configured.
+ * Only async-signal-safe calls.
+ */
+static void
+note_agent_gone (int signal_number)
+{
+  pid_t group = (pid_t) concurrent_group;
+
+  (void) signal_number;
+  if (group > 0)
+    kill (-group, SIGKILL);
+}
+
+static gboolean
+catch_agent_gone (void)
+{
+  struct sigaction action;
+
+  memset (&action, 0, sizeof action);
+  action.sa_handler = note_agent_gone;
+  sigemptyset (&action.sa_mask);
+  return sigaction (SIGPIPE, &action, NULL) == 0;
+}
+
 static gboolean
 catch_ending_signals (void)
 {
@@ -689,7 +719,7 @@ main (int argc, char *argv[])
    * SIGCHLD would let the concurrent child reap itself, and the kill that ends
    * the race could then hit a reused pid.
    */
-  if (!reset_signal_state ())
+  if (!reset_signal_state () || !catch_agent_gone ())
     {
       fprintf (stderr, "polkit-agent-helper-1: could not install helper signal handlers\n");
       goto error;
