@@ -155,7 +155,11 @@ read_line_from_agent (char *out,
           return -1;
         }
       if (bytes_read == 0)
-        return -1; /* EOF */
+        {
+          /* EOF is not an error of a call: callers test errno to tell the two apart. */
+          errno = 0;
+          return -1;
+        }
 
       agent_buffer_used += bytes_read;
     }

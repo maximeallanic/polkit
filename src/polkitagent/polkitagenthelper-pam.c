@@ -97,6 +97,16 @@ static const char *pam_service_directories[] = { "/etc/pam.d", "/usr/lib/pam.d" 
 
 /* Single byte written back by the concurrent child to report its verdict. */
 #define CONCURRENT_VERDICT_SUCCESS 'y'
+/* The concurrent stack could not be used at all (reader or service unavailable): not a refusal. */
+#define CONCURRENT_VERDICT_UNAVAILABLE 'u'
+
+/* How many times the concurrent stack is replayed when it reports itself unavailable. */
+#define CONCURRENT_UNAVAILABLE_RETRIES 5
+
+/* What pam_authenticate returned in authenticate_with_pam, PAM_SYSTEM_ERR if it never got that far.
+ * Per process: the concurrent child reads its own copy.
+ */
+static int last_authenticate_rc = PAM_SYSTEM_ERR;
 
 /* The request, as far as the conversation needs it: enough to watch the
  * concurrent stack's verdict, and to end the request itself when it wins.
@@ -176,6 +186,7 @@ authenticate_with_pam (const char *service,
   gboolean authenticated = FALSE;
   int rc;
 
+  last_authenticate_rc = PAM_SYSTEM_ERR;
   rc = pam_start (service, user_to_auth, conversation, &pam_h);
   if (rc != PAM_SUCCESS)
     {
@@ -193,6 +204,7 @@ authenticate_with_pam (const char *service,
 
   /* is user really user? */
   rc = pam_authenticate (pam_h, 0);
+  last_authenticate_rc = rc;
   if (rc != PAM_SUCCESS)
     {
       fprintf (stderr, "polkit-agent-helper-1: pam_authenticate failed: %s\n", pam_strerror (pam_h, rc));
@@ -569,8 +581,13 @@ start_concurrent_authentication (const char *user_to_auth,
   die_with_parent (parent);
 
   /* The previous request's child, killed mid-verify, can hold the reader for
-   * a moment longer, so this one fails with "already claimed". A failure
-   * within a second cannot be a finger being refused: retry it, boundedly.
+   * a moment longer, so this one fails with "already claimed". pam_fprintd
+   * reports that, a missing reader and a fprintd that is gone alike, as
+   * PAM_AUTHINFO_UNAVAIL (it never says which), while a finger that does not
+   * match is PAM_AUTH_ERR or PAM_MAXTRIES and a verification that waited is
+   * slow. So only a quick PAM_AUTHINFO_UNAVAIL is replayed, boundedly; every
+   * attempt is logged, and a stack that stays unavailable gets its own
+   * verdict instead of passing for a refusal.
    */
   {
     int attempt;
@@ -579,19 +596,38 @@ start_concurrent_authentication (const char *user_to_auth,
       {
         struct timespec begin, end;
         long took_ms;
+        gboolean authenticated;
 
         clock_gettime (CLOCK_MONOTONIC, &begin);
-        verdict = authenticate_with_pam (PAM_SERVICE_NAME_CONCURRENT, user_to_auth,
-                                         &conversation, TRUE /* authenticate only */)
-                  ? CONCURRENT_VERDICT_SUCCESS : 'n';
+        authenticated = authenticate_with_pam (PAM_SERVICE_NAME_CONCURRENT, user_to_auth,
+                                               &conversation, TRUE /* authenticate only */);
         clock_gettime (CLOCK_MONOTONIC, &end);
 
         took_ms = (end.tv_sec - begin.tv_sec) * 1000
                 + (end.tv_nsec - begin.tv_nsec) / 1000000;
 
-        if (verdict == CONCURRENT_VERDICT_SUCCESS || took_ms > 1000 || attempt >= 5)
-          break;
+        if (authenticated)
+          {
+            verdict = CONCURRENT_VERDICT_SUCCESS;
+            break;
+          }
 
+        if (last_authenticate_rc != PAM_AUTHINFO_UNAVAIL || took_ms > 1000)
+          {
+            verdict = 'n';
+            break;
+          }
+
+        if (attempt >= CONCURRENT_UNAVAILABLE_RETRIES)
+          {
+            syslog (LOG_NOTICE, "%s unavailable after %d attempts: no fingerprint for this request",
+                    PAM_SERVICE_NAME_CONCURRENT, attempt + 1);
+            verdict = CONCURRENT_VERDICT_UNAVAILABLE;
+            break;
+          }
+
+        syslog (LOG_INFO, "%s unavailable (attempt %d of %d, %ld ms), trying again",
+                PAM_SERVICE_NAME_CONCURRENT, attempt + 1, CONCURRENT_UNAVAILABLE_RETRIES + 1, took_ms);
         {
           struct timespec pause = { 0, 300 * 1000 * 1000 };
           while (nanosleep (&pause, &pause) != 0 && errno == EINTR)
@@ -914,7 +950,7 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
             {
               gboolean concurrent_ready = FALSE;
               int verdict_fd = conversation_data != NULL ? conversation_data->verdict_fd : -1;
-              char verdict;
+              char verdict = 'n';
 
               int line = read_line_from_agent (buf, sizeof buf, verdict_fd, &concurrent_ready);
 
@@ -924,7 +960,7 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
               if (!concurrent_ready)
                 {
                   syslog (LOG_NOTICE, "no answer from the agent: %s",
-                          line == 0 ? "it closed the connection" : strerror (errno));
+                          line == 0 || errno == 0 ? "it closed the connection" : strerror (errno));
                   if (conversation_data != NULL)
                     conversation_data->agent_failed = TRUE;
                   goto error;
@@ -961,6 +997,10 @@ conversation_function (int n, const struct pam_message **msg, struct pam_respons
                                   msg[i]->msg);
                   continue;
                 }
+
+              /* Not a refusal: say so once, the password is still the way through. */
+              if (verdict == CONCURRENT_VERDICT_UNAVAILABLE)
+                syslog (LOG_NOTICE, "%s is unavailable: only the password is offered", PAM_SERVICE_NAME_CONCURRENT);
 
               close (verdict_fd);
               conversation_data->verdict_fd = -1;
