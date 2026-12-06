@@ -1,3 +1,17 @@
+> **This branch (`m3e/128-1`) is not upstream polkit.** It is polkit 128 plus eight patches kept for a desktop that
+> unlocks with a fingerprint or a PIN. Why it is not proposed upstream:
+>
+> - `concurrent-1` to `concurrent-4` are Luke Freeman's work for [polkit-org/polkit#650](https://github.com/polkit-org/polkit/issues/650)
+>   (race a "concurrent" PAM stack against the password), kept with their original author. No pull request exists for them.
+>   Two of them carried a `Co-Authored-By` AI trailer, removed here.
+> - `concurrent-5` (ask a PIN after the fingerprint wins), `concurrent-6` (a vanished agent is not a crash) and
+>   `concurrent-7` (replay only an unavailable stack) are mine and build on that series; they depend on PAM services
+>   (`polkit-1-concurrent`, `polkit-1-pin`) that are specific to this setup.
+> - `agent-helper: Select the locale before running PAM` is proposed upstream as polkit-org/polkit#746.
+>
+> The patches were written with an AI assistant (Claude) and tested on one machine only (Debian, polkit 128-1).
+> Use at your own risk: this code is in the authentication path.
+
 OVERVIEW
 ========
 
